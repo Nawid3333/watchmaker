@@ -102,7 +102,11 @@ _LOGIN_ATTEMPTS = 3
 # 2026-09-26 runs: the 31st POST in a window was the first refused both times.
 # A few under the limit over a slightly longer window leaves room for clock
 # drift and for the same account being used in a browser meanwhile.
-_POST_RATE_LIMITS: dict[str, tuple[int, float]] = {"sto": (25, 61.0)}
+#
+# aniworld runs the same site software as s.to since its 2026-12-01 relaunch
+# (the same mark and toggle endpoints), so it gets the same budget. That limit
+# was measured on s.to, not on aniworld; a 429 is still waited out either way.
+_POST_RATE_LIMITS: dict[str, tuple[int, float]] = {"sto": (25, 61.0), "aniworld": (25, 61.0)}
 # How long a 429 without a usable Retry-After is waited out. A per-minute
 # window never resets within the one or two seconds ordinary backoff gives it,
 # so every retry landed in the same window and the mark failed anyway.
@@ -114,14 +118,18 @@ ACTION_UNWATCHED = "unwatched"
 # Families that expose a subscribe / watchlist control. bs.to has none.
 SUBSCRIBE_FAMILIES = frozenset({"aniworld", "sto"})
 
-# Pseudo-season used by aniworld for the /filme page.
+# aniworld's season 0 -- its films and specials, /staffel-0 -- under the name
+# its scraper and the site's own season tab give it.
 MOVIES_SEASON = "Filme"
 
 _IP_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
-_ANIME_SLUG_RE = re.compile(r"^/anime/stream/([^/?#]+)/?")
+# aniworld moved its series from /anime/stream/<slug> to /anime/<slug> on
+# 2026-12-01 and redirects the old addresses, so a batch or scraper list
+# written before then still names the same series.
+_ANIME_SLUG_RE = re.compile(r"^/anime/(?:stream/)?([^/?#]+)/?")
+_ANIME_MARKER_RE = re.compile(r"/anime/(?:stream/)?")
 _SERIE_SLUG_RE = re.compile(r"^/serie/([^/?#]+)/?")
-_STAFFEL_RE = re.compile(r"/staffel-(\d+)")
-_FILME_RE = re.compile(r"/filme(?:/|$)")
+_SERIE_MARKER_RE = re.compile(r"/serie/")
 _ERROR_TITLE_RE = re.compile(
     r"^(?:Error\s+)?(?P<code>\d{3})\b|\b(?:Error|Fehler)\s+(?P<code2>\d{3})\b",
     re.IGNORECASE,
@@ -135,24 +143,29 @@ _TRUTHY = frozenset({"1", "true", "yes"})
 # XPath expressions that prove a page really is a series page (used to rule
 # out error pages that are served with HTTP 200). These are literal
 # translations of the CSS selectors the BeautifulSoup version used.
+#
+# aniworld and s.to share one page template since aniworld's 2026-12-01
+# relaunch, so they share these and every parser below; only the path prefix
+# (/anime vs /serie) and aniworld's "Filme" name for season 0 differ.
+_SEASON_NAV_SHOWS = (
+    ".//*[@id='season-nav']//a[@data-season-pill]",
+    ".//*[@id='season-nav']//a[contains(@href, '/staffel-')]",
+)
 _SEASON_NAV_XPATHS: dict[str, tuple[str, ...]] = {
-    "aniworld": (
-        ".//*[@id='stream']//ul//li//a[contains(@href, '/staffel-')]",
-        ".//*[@id='stream']//ul//li//a[contains(@href, '/filme')]",
-    ),
-    "sto": (
-        ".//*[@id='season-nav']//a[@data-season-pill]",
-        ".//*[@id='season-nav']//a[contains(@href, '/staffel-')]",
-    ),
+    "aniworld": _SEASON_NAV_SHOWS,
+    "sto": _SEASON_NAV_SHOWS,
     "bs": (".//*[@id='seasons']//a",),
 }
 
 # XPath expressions that prove the session is authenticated, per family.
 _LOGIN_MARKERS: dict[str, str] = {
-    "aniworld": f".//div[{_hc('avatar')}]//a[contains(@href, '/user/profil/')]",
+    "aniworld": ".//form[@action='/logout']",
     "sto": ".//form[@action='/logout']",
     "bs": f".//section[{_hc('navigation')}]//a[@href='logout']",
 }
+
+# The path every series page of a family sits below.
+_SERIES_PREFIX: dict[str, str] = {"aniworld": "/anime", "sto": "/serie", "bs": "/serie"}
 
 
 class ControlMissingError(RuntimeError):
@@ -507,11 +520,17 @@ def slug_for(url: str, family: str) -> str:
     classification = classify_url(url)
     if classification:
         return classification[2]
-    marker = "/anime/stream/" if family == "aniworld" else "/serie/"
-    try:
-        return urlparse(url).path.split(marker, 1)[1].split("/", 1)[0]
-    except IndexError as exc:
-        raise ValueError(f"Cannot extract series slug from {url!r}") from exc
+    rest = _path_after_series_marker(url, family)
+    if rest is None:
+        raise ValueError(f"Cannot extract series slug from {url!r}")
+    return rest.split("/", 1)[0]
+
+
+def _path_after_series_marker(url: str, family: str) -> str | None:
+    """The path after the family's series marker -- "<slug>/staffel-3" -- or None without one."""
+    path = urlparse(url).path
+    m = (_ANIME_MARKER_RE if family == "aniworld" else _SERIE_MARKER_RE).search(path)
+    return path[m.end() :] if m else None
 
 
 def _url_below_series(url: str, family: str) -> str:
@@ -521,11 +540,10 @@ def _url_below_series(url: str, family: str) -> str:
     in the preview because a pasted episode link reads like a request to mark
     that one episode, and an unwatch run would then clear every season.
     """
-    marker = "/anime/stream/" if family == "aniworld" else "/serie/"
-    path = urlparse(url).path
-    if marker not in path:
+    rest = _path_after_series_marker(url, family)
+    if rest is None:
         return ""
-    rest = path.split(marker, 1)[1].strip("/")
+    rest = rest.strip("/")
     return rest.split("/", 1)[1].strip("/") if "/" in rest else ""
 
 
@@ -1247,23 +1265,18 @@ class DomainWorker:
 
     # ---------- page parsing ----------
     @staticmethod
-    def _extract_title(doc, family: str) -> str | None:
+    def _extract_title(doc) -> str | None:
         """Extract series title from a series page using scraper-style fallbacks.
 
-        Ordered by how clean the source is: the dedicated headings first, the
+        Ordered by how clean the source is: the dedicated heading first, the
         page <h2> next (bs.to's only real title, as "<name> Staffel N"), and
-        og:title last because there it carries the whole site suffix.
+        og:title last because there it carries the whole site suffix. Every
+        family's series heading is an h1.fw-bold, aniworld's too since its
+        2026-12-01 relaunch.
         """
-        xpaths = (
-            (".//h1[@itemprop='name']/span", f".//h1[{_hc('fw-bold')}]")
-            if family == "aniworld"
-            else (f".//h1[{_hc('fw-bold')}]",)
-        )
-        for xpath in xpaths:
-            el = _first(doc, xpath)
-            title = _clean_title(_heading_text(el))
-            if title:
-                return title
+        title = _clean_title(_heading_text(_first(doc, f".//h1[{_hc('fw-bold')}]")))
+        if title:
+            return title
 
         title = _clean_title(_heading_text(_first(doc, ".//h2")))
         if title:
@@ -1286,11 +1299,6 @@ class DomainWorker:
         for inp in doc.xpath(".//input[@name='_token'][@value]"):
             return _attr_str(inp.get("value"))
         return None
-
-    @staticmethod
-    def _extract_series_id(doc) -> str | None:
-        container = _first(doc, f".//div[{_hc('add-series')}]")
-        return _attr_str(container.get("data-series-id")) if container is not None else None
 
     def _is_logged_in(self, doc) -> bool:
         marker = _LOGIN_MARKERS.get(self.family)
@@ -1380,7 +1388,8 @@ class DomainWorker:
         payload["email"] = self.creds.get("email", "")
         payload["password"] = self.creds.get("password", "")
 
-        # s.to family uses _token; aniworld uses security_token
+        # Both families post a Laravel _token now; security_token is what
+        # aniworld's login form carried before its 2026-12-01 relaunch.
         token = payload.get("_token") or payload.get("security_token", "")
         if not token:
             for name in ("_token", "security_token"):
@@ -1422,13 +1431,11 @@ class DomainWorker:
 
     # ---------- series structure ----------
     def season_url(self, slug: str, season: int | str) -> str:
+        if self.family == "bs":
+            return f"{self.base}/serie/{slug}/{season}"
         if isinstance(season, str) and season.lower() == MOVIES_SEASON.lower():
-            return f"{self.base}/anime/stream/{slug}/filme"
-        if self.family == "aniworld":
-            return f"{self.base}/anime/stream/{slug}/staffel-{season}"
-        if self.family == "sto":
-            return f"{self.base}/serie/{slug}/staffel-{season}"
-        return f"{self.base}/serie/{slug}/{season}"
+            season = 0
+        return f"{self.base}{_SERIES_PREFIX[self.family]}/{slug}/staffel-{season}"
 
     def discover_seasons(self, doc, slug: str) -> list[int | str]:
         """List every season of a series from its already-fetched page.
@@ -1437,42 +1444,14 @@ class DomainWorker:
         them unconditionally (as this used to for bs/s.to) let unrelated numeric
         <option> values and stray data-season-id attributes invent seasons that
         do not exist.
+
+        aniworld's season 0 comes back as MOVIES_SEASON and last, the name and
+        place its scraper gives it; s.to's season 0 stays 0.
         """
         seasons: set[int] = set()
+        result: list[int | str]
 
-        if self.family == "aniworld":
-            has_movies = False
-            # `:first-of-type` becomes `not(preceding-sibling::ul)`: CSS means
-            # "first sibling of its type", not "first in the document".
-            for a in doc.xpath(".//*[@id='stream']//ul[not(preceding-sibling::ul)]//li//a"):
-                href = _attr_str(a.get("href")) or ""
-                if not href:
-                    continue
-                m = _STAFFEL_RE.search(href)
-                if m:
-                    seasons.add(int(m.group(1)))
-                elif _FILME_RE.search(href):
-                    has_movies = True
-
-            if not seasons:
-                for a in doc.xpath(".//a[@href]"):
-                    href = _attr_str(a.get("href"))
-                    if not href or "/anime/stream/" not in href:
-                        continue
-                    m = _STAFFEL_RE.search(href)
-                    if m:
-                        seasons.add(int(m.group(1)))
-                    elif _FILME_RE.search(href):
-                        has_movies = True
-
-            if not seasons:
-                seasons |= self._season_ids_from_attrs(doc)
-
-            result: list[int | str] = sorted(seasons)
-            if has_movies:
-                result.append(MOVIES_SEASON)
-
-        elif self.family == "bs":
+        if self.family == "bs":
             for a in doc.xpath(".//*[@id='seasons']//a"):
                 href = (_attr_str(a.get("href")) or "").split("?")[0].split("#")[0]
                 parts = href.strip("/").split("/")
@@ -1486,13 +1465,14 @@ class DomainWorker:
                         seasons.add(int(opt_value))
             result = sorted(seasons)
 
-        else:  # sto
+        else:  # aniworld and sto: one template
             for link in doc.xpath(".//*[@id='season-nav']//a[@data-season-pill]"):
                 season_num = _attr_str(link.get("data-season-pill"))
                 if season_num and season_num.isdigit():
                     seasons.add(int(season_num))
             if not seasons:
-                staffel_re = re.compile(rf"/serie/{re.escape(slug)}/staffel-(\d+)")
+                prefix = _ANIME_MARKER_RE.pattern if self.family == "aniworld" else "/serie/"
+                staffel_re = re.compile(rf"{prefix}{re.escape(slug)}/staffel-(\d+)")
                 for a in doc.xpath(".//a[@href]"):
                     m = staffel_re.search(_attr_str(a.get("href")) or "")
                     if m:
@@ -1500,6 +1480,8 @@ class DomainWorker:
             if not seasons:
                 seasons |= self._season_ids_from_attrs(doc)
             result = sorted(seasons)
+            if self.family == "aniworld" and 0 in seasons:
+                result = [*result[1:], MOVIES_SEASON]
 
         if not result:
             logger.warning("No seasons discovered for %s on %s — assuming season 1", slug, self.host)
@@ -1527,15 +1509,11 @@ class DomainWorker:
 
         None when the row does not say, which is never mistaken for 0.
         """
-        if self.family == "aniworld":
-            values = row.xpath(".//meta[@itemprop='episodeNumber']/@content")
-            text = str(values[0]).strip() if values else ""
-        else:
-            cell = _first(row, f".//th[{_hc('episode-number-cell')}]")
-            text = _stripped_text(cell) if cell is not None else ""
+        cell = _first(row, f".//th[{_hc('episode-number-cell')}]")
+        text = _stripped_text(cell) if cell is not None else ""
         if not text:
             text = (_attr_str(row.get("data-episode-season-id")) or "").strip()
-        if not text and self.family != "aniworld":
+        if not text:
             cell = _first(row, ".//td")
             text = _stripped_text(cell) if cell is not None else ""
         try:
@@ -1565,39 +1543,24 @@ class DomainWorker:
             rows = [row for row in rows if self._episode_number(row) != 0]
         return sum(1 for row in rows if self._row_is_watched(row)), len(rows)
 
-    def _episode_rows(self, doc) -> list:
-        if self.family == "aniworld":
-            rows = doc.xpath(f".//table[{_hc('seasonEpisodesList')}]//tbody//tr[@data-episode-id]") or doc.xpath(
-                ".//tr[@data-episode-id]"
-            )
-        else:  # bs and sto share the same episode table markup
-            rows = (
-                doc.xpath(f".//*[{_hc('episode-table')}]//tbody//tr[{_hc('episode-row')}]")
-                or doc.xpath(f".//tr[{_hc('episode-row')}]")
-                or doc.xpath(f".//*[{_hc('episode-row')}]")
-            )
-            if not rows:
-                table = _first(doc, f".//table[{_hc('episodes')}]")
-                if table is not None:
-                    rows = [r for r in table.xpath(".//tr") if r.xpath(".//td")]
+    @staticmethod
+    def _episode_rows(doc) -> list:
+        # All three families share the same episode table markup.
+        rows = (
+            doc.xpath(f".//*[{_hc('episode-table')}]//tbody//tr[{_hc('episode-row')}]")
+            or doc.xpath(f".//tr[{_hc('episode-row')}]")
+            or doc.xpath(f".//*[{_hc('episode-row')}]")
+        )
+        if not rows:
+            table = _first(doc, f".//table[{_hc('episodes')}]")
+            if table is not None:
+                rows = [r for r in table.xpath(".//tr") if r.xpath(".//td")]
         return rows
 
     def _detect_subscription_status(self, doc) -> tuple[bool | None, bool | None]:
         """Return (subscribed, watchlist) for aniworld/s.to families."""
         if self.family not in SUBSCRIBE_FAMILIES:
             return None, None
-
-        if self.family == "aniworld":
-            container = _first(doc, f".//div[{_hc('add-series')}]")
-            if container is not None:
-                return (
-                    _attr_str(container.get("data-series-favourite")) == "1",
-                    _attr_str(container.get("data-series-watchlist")) == "1",
-                )
-            return (
-                _first(doc, f".//li[{_hc('setFavourite')}][{_hc('buttonAction')}][{_hc('true')}]") is not None,
-                _first(doc, f".//li[{_hc('setWatchlist')}][{_hc('buttonAction')}][{_hc('true')}]") is not None,
-            )
 
         subscribed: bool | None = None
         watchlist: bool | None = None
@@ -1637,20 +1600,7 @@ class DomainWorker:
             logger.info("Already subscribed: %s", url)
             return True
 
-        if self.family == "aniworld":
-            series_id = self._extract_series_id(doc)
-            if not series_id:
-                logger.warning("No series-id found for subscribe on %s", url)
-                return False
-            r = await self._post_once(f"{self.base}/ajax/setFavourite", data={"series": series_id})
-            if r.status_code != 200:
-                return False
-            body = _json_body(r)
-            # A plain-text/empty body is not a refusal. The authoritative check
-            # is the Sub: status re-read from the series page after marking.
-            return bool(body.get("status")) if body is not None else True
-
-        # sto
+        # aniworld and sto: one template
         sub_url = None
         for button in self._sto_action_buttons(doc):
             if button.get("data-type") == "favorite":
@@ -1676,36 +1626,7 @@ class DomainWorker:
         Raises ControlMissingError when a required control/token is absent so the
         caller can re-authenticate and retry once.
         """
-        if self.family == "aniworld":
-            season_id = None
-            clear_all = _first(doc, f".//span[{_hc('clearAllEpisodesFromThisSeason')}]")
-            if clear_all is not None:
-                season_id = _attr_str(clear_all.get("data-season-id"))
-            if not season_id and isinstance(season, int) and season in self._season_ids_from_attrs(doc):
-                # Any element on this season page whose data-season-id matches.
-                season_id = str(season)
-            if not season_id:
-                raise ControlMissingError(f"No season-id found for {slug} s{season}")
-
-            series_id = self._extract_series_id(doc)
-            if not series_id:
-                raise ControlMissingError(f"No series-id found for {slug} s{season}")
-
-            r = await self._post(
-                f"{self.base}/ajax/watchseason",
-                data={
-                    "series": series_id,
-                    "season": season_id,
-                    "watch": "true" if action == ACTION_WATCHED else "false",
-                },
-            )
-            if r.status_code not in _OK_POST_STATUS:
-                raise RuntimeError(f"mark returned {r.status_code}")
-            body = _json_body(r)
-            if body is not None and body.get("status") is not True:
-                raise RuntimeError(f"mark refused: {body}")
-
-        elif self.family == "bs":
+        if self.family == "bs":
             verb = "watch:all" if action == ACTION_WATCHED else "unwatch:all"
             answer = await self._get_soup(f"{self.base}/serie/{slug}/{season}/des/{verb}")
             # bs.to marks by opening a link, so there is no control whose
@@ -1715,7 +1636,7 @@ class DomainWorker:
             if not self._is_logged_in(answer):
                 raise ControlMissingError(f"bs.to answered the mark link for {slug} s{season} with a logged-out page")
 
-        else:  # sto
+        else:  # aniworld and sto: one template
             ctrl = _first(doc, ".//*[@id='season-mark']")
             mark_path = _attr_str(ctrl.get("data-mark-url")) if ctrl is not None else None
             token = self._extract_csrf_token(doc)
@@ -1730,12 +1651,12 @@ class DomainWorker:
                 json={"action": "seen" if action == ACTION_WATCHED else "unseen"},
                 headers=self._csrf_headers(token),
             )
-            logger.info("s.to mark POST %s -> %s body=%r", mark_url, r.status_code, r.text[:200])
+            logger.info("%s mark POST %s -> %s body=%r", self.host, mark_url, r.status_code, r.text[:200])
             if r.status_code not in _OK_POST_STATUS:
                 raise RuntimeError(f"mark returned {r.status_code}")
             body = _json_body(r)
             if body is not None and body.get("ok") is not True:
-                raise RuntimeError(f"s.to mark did not report ok=true: {body}")
+                raise RuntimeError(f"{self.host} mark did not report ok=true: {body}")
 
     async def mark_season(self, slug: str, season: int | str, action: str) -> SeasonOutcome:
         """Mark one season and verify the result by re-reading the page."""
@@ -1959,7 +1880,7 @@ class DomainWorker:
         # reads it: a session that lapses during a long preview would
         # otherwise file a whole unwatch batch under ALREADY AT TARGET.
         soup = await self._get_account_soup(url)
-        result.title = self._extract_title(soup, self.family)
+        result.title = self._extract_title(soup)
         if is_utility_page_title(result.title):
             # A retired or mistyped slug is answered with the catalogue page at
             # HTTP 200. Marking whatever seasons it lists would target the wrong
@@ -2658,7 +2579,24 @@ def append_urls_to_scraper_lists(by_family: dict[str, set[str]]) -> None:
         try:
             existing = {line.strip() for line in _read_lines(export_path)}
             existing.discard("")
-            new_urls = sorted(urls - existing)
+            # Matched by series as well as by string: the list may name a
+            # series in another form -- aniworld's /anime/stream/<slug> from
+            # before its 2026-12-01 relaunch, another mirror, another spelling
+            # of the slug -- and a second line for it is a second scrape.
+            # The same goes for two forms of one series among the new URLs.
+            listed = {
+                slug_key(c[2])
+                for line in existing
+                if (c := classify_url(line.split("#", 1)[0].strip())) is not None and c[1] == family
+            }
+            new_urls: list[str] = []
+            for url in sorted(urls - existing):
+                c = classify_url(url)
+                if c is not None:
+                    if slug_key(c[2]) in listed:
+                        continue
+                    listed.add(slug_key(c[2]))
+                new_urls.append(url)
             if not new_urls:
                 logger.info("No new URLs to append for %s", family)
                 print(f"  {family}: nothing new to append")

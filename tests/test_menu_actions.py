@@ -103,6 +103,33 @@ class TestAppendUrlsToScraperLists:
         assert exports["sto"].read_text(encoding="utf-8").count("dup") == 1
         assert "nothing new" in out.getvalue()
 
+    def test_a_series_listed_in_another_form_is_not_added_again(self, exports):
+        # The aniworld scraper's list is in the site's 2026-12-01 form, a batch
+        # may still hold /anime/stream/<slug>; another mirror or spelling of
+        # the slug is the same series too.
+        exports["aniworld"].write_text(
+            "https://aniworld.to/anime/one-piece\nhttps://aniworld.cc/anime/Naruto\n", encoding="utf-8"
+        )
+        urls = {
+            "https://aniworld.to/anime/stream/one-piece",
+            "https://aniworld.to/anime/stream/naruto",
+            "https://aniworld.to/anime/stream/bleach",
+        }
+        with _captured():
+            wm.append_urls_to_scraper_lists({"aniworld": urls})
+        assert exports["aniworld"].read_text(encoding="utf-8").splitlines() == [
+            "https://aniworld.to/anime/one-piece",
+            "https://aniworld.cc/anime/Naruto",
+            "https://aniworld.to/anime/stream/bleach",
+        ]
+
+    def test_two_forms_of_one_new_series_are_added_once(self, exports):
+        exports["aniworld"].write_text("", encoding="utf-8")
+        urls = {"https://aniworld.to/anime/stream/bleach", "https://aniworld.cc/anime/bleach"}
+        with _captured():
+            wm.append_urls_to_scraper_lists({"aniworld": urls})
+        assert exports["aniworld"].read_text(encoding="utf-8").splitlines() == ["https://aniworld.cc/anime/bleach"]
+
     def test_a_missing_export_file_is_only_created_with_permission(self, exports):
         assert not exports["sto"].exists()
         with _captured() as out, _answers("n", default="n"):

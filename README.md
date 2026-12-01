@@ -166,7 +166,8 @@ A season counts as successful only when the episode page, re-read after the requ
   - a **listed** episode 0 that now stays watched (the entry may no longer be needed),
   - a **stale** entry, whose season no longer has an episode 0.
 - Before the preview, each family's ignore list is shown with the file it came from and how many seasons it holds. A list that is missing, unreadable or malformed ignores nothing and is flagged `⚠` there, again right above `proceed with marking?`, and in the run summary. The BS.to scraper keeps no such list, so for bs.to its absence is only noted.
-- s.to accepts 30 POSTs (season marks and subscribes together) per minute per account, then refuses every POST until the minute is up. watchmaker spaces its s.to POSTs to stay under that, and waits out a whole window on a `429` rather than retrying into it.
+- s.to accepts 30 POSTs (season marks and subscribes together) per minute per account, then refuses every POST until the minute is up. watchmaker spaces its s.to POSTs to stay under that, and waits out a whole window on a `429` rather than retrying into it. aniworld has run the same site software since its relaunch on 2026-12-01, so its POSTs are spaced the same way (on its own allowance); that limit was measured on s.to only.
+- aniworld's series addresses changed with that relaunch from `/anime/stream/<name>` to `/anime/<name>`, and its films page became season 0 (`/staffel-0`), still shown as `Filme`. Batch files and scraper lists in the old form keep working: both forms name the same series.
 
 ## Tests
 

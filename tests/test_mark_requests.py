@@ -25,13 +25,14 @@ from main import ACTION_UNWATCHED, ACTION_WATCHED, ControlMissingError, DomainWo
 STO_SEASON = """<html><head><meta name="csrf-token" content="tok"></head><body>
 <div id="season-mark" data-mark-url="/serie/foo/staffel-1/mark"></div></body></html>"""
 
-ANIWORLD_SEASON = """<html><body><div class="add-series" data-series-id="42"></div>
-<span class="clearAllEpisodesFromThisSeason" data-season-id="7"></span></body></html>"""
+# aniworld since its 2026-12-01 relaunch: s.to's season control, whose
+# mark URL lives below /shows rather than below the page's own /anime path.
+ANIWORLD_SEASON = """<html><head><meta name="csrf-token" content="tok"></head><body>
+<div id="season-mark" data-mark-url="/shows/x/season/1/mark"></div></body></html>"""
 
 # Every family's logged-in chrome, which DomainWorker._is_logged_in looks for:
 # the page a live session is served.
 LOGGED_IN_PAGE = """<html><body><form action="/logout"></form>
-<div class="avatar"><a href="/user/profil/me"></a></div>
 <section class="navigation"><a href="logout">Logout</a></section></body></html>"""
 
 
@@ -93,27 +94,34 @@ class TestAniworldMarkRequest(unittest.IsolatedAsyncioTestCase):
         await w._issue_mark(_doc(html), w.season_url("x", 1), "x", 1, action)
         return w
 
-    async def test_watched_and_unwatched_send_opposite_flags(self):
-        self.assertEqual(
-            (await self._mark(ACTION_WATCHED)).posts[0]["data"], {"series": "42", "season": "7", "watch": "true"}
-        )
-        self.assertEqual(
-            (await self._mark(ACTION_UNWATCHED)).posts[0]["data"], {"series": "42", "season": "7", "watch": "false"}
-        )
+    async def test_watched_and_unwatched_send_opposite_actions(self):
+        self.assertEqual((await self._mark(ACTION_WATCHED)).posts[0]["json"], {"action": "seen"})
+        self.assertEqual((await self._mark(ACTION_UNWATCHED)).posts[0]["json"], {"action": "unseen"})
 
-    async def test_the_request_goes_to_the_watchseason_endpoint(self):
-        self.assertEqual((await self._mark(ACTION_WATCHED)).posts[0]["url"], "https://aniworld.to/ajax/watchseason")
+    async def test_the_request_goes_to_the_season_control_with_the_csrf_token(self):
+        post = (await self._mark(ACTION_WATCHED)).posts[0]
+        self.assertEqual(post["url"], "https://aniworld.to/shows/x/season/1/mark")
+        self.assertEqual(post["headers"]["X-CSRF-TOKEN"], "tok")
 
-    async def test_missing_ids_ask_for_a_re_login(self):
-        without_season = ANIWORLD_SEASON.replace("clearAllEpisodesFromThisSeason", "other")
-        without_series = ANIWORLD_SEASON.replace("add-series", "other")
-        for html in (without_season, without_series):
+    async def test_a_missing_control_or_token_asks_for_a_re_login(self):
+        for html in (
+            ANIWORLD_SEASON.replace('id="season-mark"', 'id="other"'),
+            ANIWORLD_SEASON.replace("csrf-token", "x"),
+        ):
             with self.subTest(html=html[:60]), self.assertRaises(ControlMissingError):
                 await self._mark(ACTION_WATCHED, html=html)
 
     async def test_a_refusal_is_a_failure_not_a_success(self):
-        with self.assertRaises(RuntimeError):
-            await self._mark(ACTION_WATCHED, response=httpx.Response(200, json={"status": False}))
+        for response in (httpx.Response(200, json={"ok": False}), httpx.Response(500)):
+            with self.subTest(status=response.status_code), self.assertRaises(RuntimeError):
+                await self._mark(ACTION_WATCHED, response=response)
+
+    async def test_season_0_is_marked_on_its_own_page(self):
+        w = RecordingWorker("aniworld.to")
+        page = ANIWORLD_SEASON.replace("/season/1/", "/season/0/")
+        await w._issue_mark(_doc(page), w.season_url("x", "Filme"), "x", "Filme", ACTION_WATCHED)
+        self.assertEqual(w.season_url("x", "Filme"), "https://aniworld.to/anime/x/staffel-0")
+        self.assertEqual(w.posts[0]["url"], "https://aniworld.to/shows/x/season/0/mark")
 
 
 class TestBsMarkRequest(unittest.IsolatedAsyncioTestCase):
@@ -293,11 +301,23 @@ class TestPostPacing(PacedCase):
         await second._post("https://serienstream.to/shows/x/season/1/mark")
         self.assertEqual(len(self.clock.sleeps), 1)
 
-    async def test_gets_and_other_families_are_not_paced(self):
+    async def test_aniworld_has_its_own_window(self):
+        # Same site software as s.to since 2026-12-01, so the same budget --
+        # but its own: the accounts are separate, so one never waits for the other.
+        limit, _period = main._POST_RATE_LIMITS["aniworld"]
         sto, aniworld = self.worker("serienstream.to"), self.worker("aniworld.to")
+        for _ in range(limit):
+            await sto._post("https://serienstream.to/shows/x/season/1/mark")
+            await aniworld._post("https://aniworld.to/shows/x/season/1/mark")
+        self.assertEqual(self.clock.sleeps, [])
+        await aniworld._post("https://aniworld.to/shows/x/season/2/mark")
+        self.assertEqual(len(self.clock.sleeps), 1)
+
+    async def test_gets_and_bs_are_not_paced(self):
+        sto, bs = self.worker("serienstream.to"), self.worker("burningseries.ac")
         for _ in range(60):
             await sto._request("GET", "https://serienstream.to/serie/x/staffel-1")
-            await aniworld._post("https://aniworld.to/ajax/watchseason")
+            await bs._post("https://burningseries.ac/login")
         self.assertEqual(self.clock.sleeps, [])
 
 

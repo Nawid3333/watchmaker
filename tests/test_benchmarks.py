@@ -28,7 +28,7 @@ def _batch_lines(count: int) -> list[str]:
     lines = ["# my working list"]
     for n in range(count):
         host = hosts[n % 3]
-        path = "/anime/stream/" if host.startswith("aniworld") else "/serie/"
+        path = "/anime/" if host.startswith("aniworld") else "/serie/"
         lines.append(f"https://{host}{path}show-{n:05d}")
     lines.append(wm.KEEP_MARKER)
     lines.append("https://serienstream.to/serie/pinned-forever")

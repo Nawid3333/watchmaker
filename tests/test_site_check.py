@@ -28,14 +28,14 @@ ACCOUNT_NAME = "SecretAccountName"
 STO, ANI, BS = "serienstream.to", "aniworld.to", "burningseries.ac"
 
 STO_SERIES = "/serie/die-simpsons"
-ANI_SERIES = "/anime/stream/one-piece"
+ANI_SERIES = "/anime/one-piece"
 BS_SERIES = "/serie/Breaking-Bad"
 
 # Logged-in chrome per site: the marker DomainWorker._is_logged_in looks for,
 # next to the account name the report must never repeat.
 CHROME = {
     STO: f'<form action="/logout"></form><a href="/user/profil/{ACCOUNT_NAME}">{ACCOUNT_NAME}</a>',
-    ANI: f'<div class="avatar"><a href="/user/profil/{ACCOUNT_NAME}">{ACCOUNT_NAME}</a></div>',
+    ANI: f'<form method="POST" action="/logout"></form><a href="/user/{ACCOUNT_NAME}">{ACCOUNT_NAME}</a>',
     BS: f'<section class="navigation"><strong>{ACCOUNT_NAME}</strong><a href="logout">Logout</a></section>',
 }
 # What only a logged-in page carries: the controls a mark or subscribe uses.
@@ -43,8 +43,10 @@ CONTROLS = {
     STO: """<meta name="csrf-token" content="tok">
 <div id="season-mark" data-mark-url="/serie/die-simpsons/staffel-1/mark"></div>
 <div class="d-none d-md-flex"><button class="js-action-btn" data-type="favorite"></button></div>""",
-    ANI: """<div class="add-series" data-series-id="42" data-series-favourite="0" data-series-watchlist="0"></div>
-<span class="clearAllEpisodesFromThisSeason" data-season-id="7"></span>""",
+    ANI: """<meta name="csrf-token" content="tok">
+<div id="season-mark" data-mark-url="/shows/one-piece/season/1/mark"></div>
+<div class="d-none d-md-flex"><button class="series-tile js-action-btn" data-type="favorite" data-active="0"
+data-url="/series/476/favorite/toggle"></button></div>""",
     BS: "",
 }
 
@@ -61,13 +63,15 @@ PAGES = {
 </tbody></table></body></html>""",
     },
     ANI: {
-        "/login": """<html><body><form action="/login" method="post"><input type="email" name="email">
-<input type="password" name="password"></form></body></html>""",
-        ANI_SERIES: f"""<html><body>{{chrome}}<h1 itemprop="name"><span>One Piece</span></h1><div id="stream"><ul>
-<li><a href="{ANI_SERIES}/staffel-1">1</a></li><li><a href="{ANI_SERIES}/filme">Filme</a></li></ul></div>
-{{controls}}</body></html>""",
-        f"{ANI_SERIES}/staffel-1": """<html><body>{chrome}{controls}<table class="seasonEpisodesList"><tbody>
-<tr data-episode-id="11"><td>1</td></tr><tr data-episode-id="12"><td>2</td></tr></tbody></table></body></html>""",
+        "/login": """<html><body><form action="/login" method="post"><input type="hidden" name="_token" value="t">
+<input type="email" name="email"><input type="password" name="password"></form></body></html>""",
+        ANI_SERIES: f"""<html><body>{{chrome}}<h1 class="series-hero__title fw-bold">One Piece</h1>
+<nav id="season-nav"><a data-season-pill="0" href="{ANI_SERIES}/staffel-0">Filme</a>
+<a data-season-pill="1" href="{ANI_SERIES}/staffel-1">1</a></nav>{{controls}}</body></html>""",
+        f"{ANI_SERIES}/staffel-1": """<html><body>{chrome}{controls}<table class="table episode-table"><tbody>
+<tr class="episode-row"><th class="episode-number-cell">1</th><td>Ich bin Ruffy</td></tr>
+<tr class="episode-row"><th class="episode-number-cell">2</th><td>Der Schwertkämpfer</td></tr>
+</tbody></table></body></html>""",
     },
     BS: {
         "/login": """<html><body><form action="login" method="post">
@@ -162,9 +166,9 @@ class HealthySitesTests(unittest.TestCase):
     def test_with_credentials_every_logged_in_check_passes(self):
         results = run(FakeSites(), credentials=True)
         self.assertEqual(failed(results), [])
-        for check in (f"{STO}: login", f"{STO}: subscribe control", f"{STO}: mark controls"):
-            self.assertEqual(results[check].status, PASS, check)
-        self.assertEqual(results[f"{ANI}: mark controls"].status, PASS)
+        for host in (STO, ANI):
+            for check in (f"{host}: login", f"{host}: subscribe control", f"{host}: mark controls"):
+                self.assertEqual(results[check].status, PASS, check)
         self.assertEqual(results[f"{BS}: login"].status, PASS)
         self.assertEqual(results[f"{BS}: mark controls"].status, SKIPPED)
 
@@ -212,12 +216,15 @@ class LayoutChangeTests(unittest.TestCase):
         results = run(FakeSites({STO: {f"{STO_SERIES}/staffel-1": page}}), credentials=True)
         self.assert_only_failure(results, f"{STO}: mark controls")
 
-    def test_a_season_page_without_the_aniworld_series_id(self):
-        page = PAGES[ANI][f"{ANI_SERIES}/staffel-1"].replace(
-            "{controls}", '<span class="clearAllEpisodesFromThisSeason" data-season-id="7"></span>'
-        )
+    def test_a_season_page_without_the_aniworld_mark_control(self):
+        page = PAGES[ANI][f"{ANI_SERIES}/staffel-1"].replace("{controls}", '<meta name="csrf-token" content="t">')
         results = run(FakeSites({ANI: {f"{ANI_SERIES}/staffel-1": page}}), credentials=True)
         self.assert_only_failure(results, f"{ANI}: mark controls")
+
+    def test_an_aniworld_series_page_without_the_subscribe_button(self):
+        page = PAGES[ANI][ANI_SERIES].replace("{controls}", "")
+        results = run(FakeSites({ANI: {ANI_SERIES: page}}), credentials=True)
+        self.assert_only_failure(results, f"{ANI}: subscribe control")
 
     def test_a_series_page_without_the_subscribe_button(self):
         page = PAGES[STO][STO_SERIES].replace("{controls}", "")

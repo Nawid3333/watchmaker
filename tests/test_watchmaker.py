@@ -83,6 +83,19 @@ class TestUrlParsing(unittest.TestCase):
             ("burningseries.ac", "bs", "The-Divorce-Insurance"),
         )
 
+    def test_aniworld_addresses_before_and_after_the_relaunch_name_one_series(self):
+        # aniworld moved /anime/stream/<slug> to /anime/<slug> on 2026-12-01 and
+        # redirects the old form, so batches written before then still work.
+        for url in (
+            "https://aniworld.to/anime/naruto",
+            "https://aniworld.to/anime/naruto/staffel-2",
+            "https://aniworld.to/anime/stream/naruto",
+            "https://aniworld.to/anime/stream/naruto/staffel-2",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(classify_url(url), ("aniworld.to", "aniworld", "naruto"))
+                self.assertEqual(main.slug_for(url, "aniworld"), "naruto")
+
     def test_classify_strips_www(self):
         result = classify_url("https://www.aniworld.to/anime/stream/x")
         self.assertIsNotNone(result)
@@ -207,14 +220,21 @@ class TestFileWriting(TempFileCase):
 
 
 # ==================== HTML parsing ====================
+# aniworld since its 2026-12-01 relaunch: s.to's template, below /anime, with
+# season 0 (films and specials) as the first pill, labelled "Filme".
 ANIWORLD_SERIES = """
-<div class="add-series" data-series-id="42" data-series-favourite="1" data-series-watchlist="0"></div>
-<div id="stream"><ul>
-  <li><a href="/anime/stream/x/staffel-1">1</a></li>
-  <li><a href="/anime/stream/x/staffel-2">2</a></li>
-  <li><a href="/anime/stream/x/filme">Filme</a></li>
-</ul></div>
-<h1 itemprop="name"><span>Naruto</span></h1>
+<h1 class="series-hero__title fw-bold">Naruto</h1>
+<nav id="season-nav">
+  <a data-season-pill="0" href="/anime/x/staffel-0">Filme</a>
+  <a data-season-pill="1" href="/anime/x/staffel-1">1</a>
+  <a data-season-pill="2" href="/anime/x/staffel-2">2</a>
+</nav>
+<div class="d-none d-md-flex">
+  <button class="series-tile js-action-btn is-active" data-type="favorite" data-active="1"
+          data-url="/series/42/favorite/toggle"></button>
+  <button class="series-tile js-action-btn" data-type="watchlater" data-active="0"
+          data-url="/series/42/watch-later/toggle"></button>
+</div>
 """
 
 BS_SERIES = """
@@ -235,8 +255,27 @@ STO_SERIES = """
 
 class TestSeasonDiscovery(unittest.TestCase):
     def test_aniworld_seasons_and_movies(self):
+        # Season 0 is the scraper's "Filme", and last, wherever its pill sits.
         w = DomainWorker("aniworld.to")
         self.assertEqual(w.discover_seasons(soup(ANIWORLD_SERIES), "x"), [1, 2, "Filme"])
+
+    def test_aniworld_without_a_season_0_has_no_films(self):
+        w = DomainWorker("aniworld.to")
+        page = ANIWORLD_SERIES.replace('<a data-season-pill="0" href="/anime/x/staffel-0">Filme</a>', "")
+        self.assertEqual(w.discover_seasons(soup(page), "x"), [1, 2])
+
+    def test_sto_season_0_keeps_its_number(self):
+        w = DomainWorker("serienstream.to")
+        html = '<nav id="season-nav"><a data-season-pill="0" href="/serie/foo/staffel-0">Specials</a></nav>'
+        self.assertEqual(w.discover_seasons(soup(html + STO_SERIES), "foo"), [0, 1, 2])
+
+    def test_aniworld_href_fallback_reads_both_address_forms(self):
+        w = DomainWorker("aniworld.to")
+        html = (
+            '<a href="/anime/x/staffel-2">2</a><a href="/anime/stream/x/staffel-1">1</a>'
+            '<a href="/anime/x/staffel-0">Filme</a><a href="/anime/other/staffel-9">9</a>'
+        )
+        self.assertEqual(w.discover_seasons(soup(html), "x"), [1, 2, "Filme"])
 
     def test_bs_ignores_unrelated_numeric_options(self):
         # Regression: the <option value="99"> fallback used to run even when the
@@ -271,10 +310,10 @@ class TestSeasonDiscovery(unittest.TestCase):
 class TestEpisodeCounting(unittest.TestCase):
     def test_aniworld_rows(self):
         w = DomainWorker("aniworld.to")
-        html = """<table class="seasonEpisodesList"><tbody>
-            <tr data-episode-id="1" class="seen"></tr>
-            <tr data-episode-id="2"></tr>
-            <tr data-episode-id="3" class="watched"></tr>
+        html = """<table class="table episode-table"><tbody>
+            <tr class="episode-row seen"><th class="episode-number-cell">1</th></tr>
+            <tr class="episode-row"><th class="episode-number-cell">2</th></tr>
+            <tr class="episode-row seen"><th class="episode-number-cell">3</th></tr>
         </tbody></table>"""
         self.assertEqual(w._count_episodes(soup(html)), (2, 3))
 
@@ -294,12 +333,12 @@ class TestEpisodeCounting(unittest.TestCase):
 
 class TestPageDetails(unittest.TestCase):
     def test_titles(self):
-        self.assertEqual(DomainWorker._extract_title(soup(ANIWORLD_SERIES), "aniworld"), "Naruto")
-        self.assertEqual(DomainWorker._extract_title(soup(BS_SERIES), "bs"), "Foo")
+        self.assertEqual(DomainWorker._extract_title(soup(ANIWORLD_SERIES)), "Naruto")
+        self.assertEqual(DomainWorker._extract_title(soup(BS_SERIES)), "Foo")
 
     def test_title_from_og_meta_strips_season(self):
         html = '<meta property="og:title" content="Dark Staffel 2 online sehen">'
-        self.assertEqual(DomainWorker._extract_title(soup(html), "sto"), "Dark")
+        self.assertEqual(DomainWorker._extract_title(soup(html)), "Dark")
 
     def test_bs_h2_beats_polluted_og_title(self):
         # bs.to has no h1 and its og:title carries the whole site suffix, so the
@@ -308,7 +347,7 @@ class TestPageDetails(unittest.TestCase):
             "<h2>The Divorce Insurance Staffel 1</h2>"
             '<meta property="og:title" content="The Divorce Insurance (1) - Burning Series: Serien online sehen">'
         )
-        self.assertEqual(DomainWorker._extract_title(soup(html), "bs"), "The Divorce Insurance")
+        self.assertEqual(DomainWorker._extract_title(soup(html)), "The Divorce Insurance")
 
     def test_inline_small_tag_is_not_glued_to_the_title(self):
         # Real bs.to markup: "<h2>Harry Potter<small>Specials</small></h2>".
@@ -317,20 +356,20 @@ class TestPageDetails(unittest.TestCase):
 		Harry Potter
 			<small>Specials</small>
 </h2>"""
-        self.assertEqual(DomainWorker._extract_title(soup(html), "bs"), "Harry Potter")
+        self.assertEqual(DomainWorker._extract_title(soup(html)), "Harry Potter")
 
     def test_inline_small_season_marker(self):
         html = """<h2>
 		The Divorce Insurance
 			<small>Staffel 1</small>
 </h2>"""
-        self.assertEqual(DomainWorker._extract_title(soup(html), "bs"), "The Divorce Insurance")
+        self.assertEqual(DomainWorker._extract_title(soup(html)), "The Divorce Insurance")
 
     def test_extract_title_does_not_mutate_the_soup(self):
         # The soup is shared with season discovery and the subscribe check.
         page = soup(BS_SERIES)
         before = str(page)
-        DomainWorker._extract_title(page, "bs")
+        DomainWorker._extract_title(page)
         self.assertEqual(str(page), before)
 
     def test_utility_page_titles_are_recognised(self):
@@ -377,8 +416,10 @@ class TestPageDetails(unittest.TestCase):
 
     def test_login_markers(self):
         w = DomainWorker("aniworld.to")
-        self.assertTrue(w._is_logged_in(soup('<div class="avatar"><a href="/user/profil/me"></a></div>')))
-        self.assertFalse(w._is_logged_in(soup("<div></div>")))
+        self.assertTrue(w._is_logged_in(soup('<form method="POST" action="/logout"></form><a href="/user/me">me</a>')))
+        self.assertFalse(w._is_logged_in(soup('<form method="POST" action="/login"></form>')))
+        # The header aniworld had before its 2026-12-01 relaunch no longer counts.
+        self.assertFalse(w._is_logged_in(soup('<div class="avatar"><a href="/user/profil/me"></a></div>')))
 
 
 # ==================== result reporting ====================
@@ -431,11 +472,7 @@ class TestSeriesResult(unittest.TestCase):
 # The logged-in chrome of all three sites at once: what
 # DomainWorker._is_logged_in looks for. A season page is only counted when it
 # carries it, so every page a live session would be served carries it here.
-SESSION_CHROME = (
-    '<form action="/logout"></form>'
-    '<div class="avatar"><a href="/user/profil/me"></a></div>'
-    '<section class="navigation"><a href="logout">Logout</a></section>'
-)
+SESSION_CHROME = '<form action="/logout"></form><section class="navigation"><a href="logout">Logout</a></section>'
 
 
 class LoggedOut(str):
@@ -793,12 +830,9 @@ class TestEpisodeZero(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(w._count_episodes(page), (1, 3))
         self.assertEqual(w._count_episodes(page, skip_episode_zero=True), (1, 2))
 
-    def test_aniworld_numbers_come_from_the_episode_meta(self):
+    def test_aniworld_numbers_come_from_the_number_cell(self):
         w = DomainWorker("aniworld.to")
-        rows = "".join(
-            f'<tr data-episode-id="{n}"><td><meta itemprop="episodeNumber" content="{n}"></td></tr>' for n in (0, 1)
-        )
-        page = soup(f'<table class="seasonEpisodesList"><tbody>{rows}</tbody></table>')
+        page = soup(numbered((0, False), (1, False)))
         self.assertEqual(w._count_episodes(page, skip_episode_zero=True), (0, 1))
 
     def test_a_row_without_a_number_is_never_taken_for_episode_zero(self):
@@ -1108,11 +1142,11 @@ class TestSeasonUrls(unittest.TestCase):
     def test_per_family_url_shapes(self):
         self.assertEqual(
             DomainWorker("aniworld.to").season_url("naruto", 2),
-            "https://aniworld.to/anime/stream/naruto/staffel-2",
+            "https://aniworld.to/anime/naruto/staffel-2",
         )
         self.assertEqual(
             DomainWorker("aniworld.to").season_url("naruto", "Filme"),
-            "https://aniworld.to/anime/stream/naruto/filme",
+            "https://aniworld.to/anime/naruto/staffel-0",
         )
         self.assertEqual(
             DomainWorker("serienstream.to").season_url("foo", 3),
@@ -1737,6 +1771,8 @@ class TestPreviewSaysASeasonUrlMarksTheWholeSeries(HostFlowCase):
         cases = {
             ("https://aniworld.to/anime/stream/naruto/staffel-2/episode-1", "aniworld"): "staffel-2/episode-1",
             ("https://aniworld.to/anime/stream/naruto/filme", "aniworld"): "filme",
+            ("https://aniworld.to/anime/naruto/staffel-0/episode-1", "aniworld"): "staffel-0/episode-1",
+            ("https://aniworld.to/anime/naruto", "aniworld"): "",
             ("https://burningseries.ac/serie/Foo/1/de", "bs"): "1/de",
             ("https://serienstream.to/serie/foo?x=1", "sto"): "",
             ("https://serienstream.to/serie/foo/", "sto"): "",

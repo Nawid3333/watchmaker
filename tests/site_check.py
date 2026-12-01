@@ -55,7 +55,7 @@ _MARK = {PASS: "✅ pass", FAIL: "❌ fail", UNREACHABLE: "⚠️ unreachable", 
 # after these.
 PROBE_SLUGS = {
     "sto": ("die-simpsons", "the-walking-dead", "breaking-bad"),
-    "aniworld": ("one-piece", "naruto", "jujutsu-kaisen"),
+    "aniworld": ("one-piece", "naruto", "jujutsu-kaisen-anime"),
     "bs": ("Breaking-Bad", "Better-Call-Saul", "Die-Simpsons"),
 }
 # The form fields _login_form posts, per family.
@@ -70,7 +70,7 @@ CREDENTIAL_VARS = {
     "aniworld": "ANIWORLD_EMAIL and ANIWORLD_PASSWORD",
     "bs": "BS_USERNAME and BS_PASSWORD",
 }
-_SERIES_PATH = {"sto": "/serie/{slug}", "aniworld": "/anime/stream/{slug}", "bs": "/serie/{slug}"}
+_SERIES_PATH = {"sto": "/serie/{slug}", "aniworld": "/anime/{slug}", "bs": "/serie/{slug}"}
 _SLUG_RE = {"sto": main._SERIE_SLUG_RE, "aniworld": main._ANIME_SLUG_RE, "bs": main._SERIE_SLUG_RE}
 
 # Titles of the interstitial pages bot protection serves instead of the site.
@@ -204,7 +204,7 @@ async def check_public_pages(client: httpx.AsyncClient, worker: main.DomainWorke
         return [Result("series page", FAIL, detail)], None
     slug, _url, doc = found
     problems = []
-    title = worker._extract_title(doc, worker.family)
+    title = worker._extract_title(doc)
     if not title or main.is_utility_page_title(title):
         problems.append("no series title found")
     if not has_season_nav(doc, worker.family):
@@ -254,9 +254,9 @@ async def check_logged_in(worker: main.DomainWorker, slug: str | None) -> list[R
         return [*results, Result("mark controls", UNREACHABLE, str(exc))]
     if series_doc is None or season_doc is None or not worker._is_logged_in(season_doc):
         return [*results, Result("mark controls", FAIL, "season page does not show the logged-in marker")]
-    if family == "sto" and worker._detect_subscription_status(series_doc)[0] is None:
+    if family in main.SUBSCRIBE_FAMILIES and worker._detect_subscription_status(series_doc)[0] is None:
         results.append(Result("subscribe control", FAIL, "subscribe button not found on the series page"))
-    elif family == "sto":
+    elif family in main.SUBSCRIBE_FAMILIES:
         results.append(Result("subscribe control", PASS, "subscribe button found"))
     if family == "bs":
         results.append(Result("mark controls", SKIPPED, "bs.to marks by link, not by a page control"))
