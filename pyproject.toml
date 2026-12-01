@@ -23,7 +23,7 @@ dev = ["pytest>=9.2.0", "ruff>=0.17.6", "pyright>=1.1.414"]
 watchmaker = "main:_run_cli"
 
 [tool.setuptools]
-py-modules = ["main", "config"]
+py-modules = ["main", "config", "term"]
 
 # ==================== RELEASE AUTOMATION ====================
 # Version is bumped automatically by python-semantic-release, driven by
