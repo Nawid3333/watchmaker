@@ -1007,16 +1007,6 @@ class SeriesResult:
         """Why each failed season failed, one line each; empty when none did."""
         return [f"S{s.season}: {s.note or 'not at target'}" for s in self.seasons if not s.ok]
 
-    def detail_lines(self) -> list[str]:
-        lines = []
-        for s in self.seasons:
-            target = s.target(self.action)
-            if s.watched_before == target and s.ok:
-                continue
-            note = f"  ({s.note})" if s.note else ""
-            lines.append(f"▶S{s.season}: {s.watched_before}/{s.total} -> {s.watched_after}/{s.total}{note}")
-        return lines
-
 
 @dataclass
 class SeriesPlan:
@@ -2907,8 +2897,10 @@ async def _preview(
 
                 if needs_mark or needs_sub or unreadable:
                     todo.append((result, plan))
+                    # One line per series: the whole series is marked, and the
+                    # headline already carries its seasons and the before/after
+                    # count, so a line per season only repeated it.
                     block = [headline]
-                    block += [f"        {line}" for line in result.detail_lines()]
                     block += zero_lines
                     if unreadable:
                         block.append("        ⚠ some seasons list no episodes — will be reported as failed")

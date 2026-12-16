@@ -453,20 +453,6 @@ class TestSeriesResult(unittest.TestCase):
         r = SeriesResult("h", "sto", "u", "s", action=ACTION_WATCHED)
         self.assertFalse(r.at_target)
 
-    def test_detail_lines_only_show_changes(self):
-        r = SeriesResult(
-            "h",
-            "sto",
-            "u",
-            "s",
-            action=ACTION_WATCHED,
-            seasons=[
-                SeasonOutcome(season=1, total=5, watched_before=5, watched_after=5),
-                SeasonOutcome(season=2, total=5, watched_before=1, watched_after=5),
-            ],
-        )
-        self.assertEqual(r.detail_lines(), ["▶S2: 1/5 -> 5/5"])
-
 
 # ==================== marking + verification ====================
 # The logged-in chrome of all three sites at once: what
@@ -1767,6 +1753,24 @@ class TestPreviewSaysASeasonUrlMarksTheWholeSeries(HostFlowCase):
         out = await self._preview("https://serienstream.to/serie/one/")
         self.assertNotIn("that part is ignored", out)
 
+    async def test_a_series_to_change_is_one_line_without_a_line_per_season(self):
+        """The whole series is marked, so the headline's season list and its
+        before/after count say everything; a line per season only repeated it."""
+
+        def result(worker, url, action, slug):
+            seasons = [SeasonOutcome(n, total=5, watched_before=0, watched_after=5) for n in (1, 2, 3)]
+            return SeriesResult(worker.host, worker.family, url, slug, action=action, seasons=seasons, title="One")
+
+        with mock.patch.object(ScriptedWorker, "_result", result), redirect_stdout(io.StringIO()) as out:
+            todo, _done, _broken = await main._preview(
+                ACTION_WATCHED, {"serienstream.to": ["https://serienstream.to/serie/one"]}
+            )
+        self.assertEqual(len(todo), 1)
+        text = out.getvalue()
+        self.assertIn("One", text)
+        self.assertIn("[1,2,3] — 0/15 → 15/15", text)
+        self.assertNotIn("▶S", text)
+
     def test_what_a_url_names_below_its_series(self):
         cases = {
             ("https://aniworld.to/anime/stream/naruto/staffel-2/episode-1", "aniworld"): "staffel-2/episode-1",
@@ -2405,8 +2409,9 @@ class TestMarkSectionWatched(SectionCase, unittest.IsolatedAsyncioTestCase):
         for permanent, series in ((False, self.TEMP), (True, self.PERM)):
             with self.subTest(permanent=permanent):
                 run, _shown = await self._mark(permanent, {"serienstream.to": [self.TEMP, self.PERM]}, rejected)
-                self.assertEqual(run.await_args.args[1], {"serienstream.to": [series]})
-                self.assertEqual([item["line"] for item in run.await_args.args[2]], ["not a url"])
+                (call,) = run.await_args_list
+                self.assertEqual(call.args[1], {"serienstream.to": [series]})
+                self.assertEqual([item["line"] for item in call.args[2]], ["not a url"])
 
     async def test_a_part_with_only_unsupported_lines_still_names_them(self):
         self.write(self.TEMP, self.KEEP, "not a url")
